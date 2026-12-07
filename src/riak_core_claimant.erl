@@ -36,7 +36,6 @@
          commit/0,
          clear/0,
          ring_changed/2,
-         pending_close/2,
          create_bucket_type/2,
          update_bucket_type/2,
          bucket_type_status/1,
@@ -179,10 +178,6 @@ resize_ring(NewRingSize) ->
 -spec abort_resize() -> ok | {error, atom()}.
 abort_resize() ->
     stage(node(), abort_resize).
-
--spec pending_close(riak_core_ring(), any()) -> ok.
-pending_close(Ring, RingID) ->
-    gen_server:call(?MODULE, {pending_close, Ring, RingID}).
 
 %% @doc Stage a request to set a new location for the given node.
 -spec set_node_location(node(), string()) -> ok | {error, atom()}.
@@ -361,10 +356,6 @@ handle_call({activate_bucket_type, BucketType}, _From, State) ->
     Reply = maybe_activate_type(BucketType, Status, Existing),
     {reply, Reply, State};
 
-handle_call({pending_close, Ring, RingID}, _From, State) ->
-    State2 = tick(Ring, RingID, State),
-    {reply, ok, State2};
-
 handle_call(stop, _From, State) ->
     {stop, normal, ok, State};
 
@@ -380,7 +371,7 @@ handle_cast(_Msg, State) ->
     {noreply, State}.
 
 handle_info(tick, State) ->
-    State2 = tick(none, riak_core_ring_manager:get_ring_id(), State),
+    State2 = tick(riak_core_ring_manager:get_ring_id(), State),
     {noreply, State2};
 
 handle_info(reset_ring_id, State) ->
@@ -706,24 +697,17 @@ schedule_tick() ->
     Tick = app_helper:get_env(riak_core, claimant_tick, 10000),
     erlang:send_after(Tick, ?MODULE, tick).
 
-tick(PreFetchRing, RingID, State=#state{last_ring_id=LastID}) ->
+tick(RingID, State=#state{last_ring_id=LastID}) ->
     maybe_enable_ensembles(),
     case RingID of
         LastID ->
             schedule_tick(),
             State;
         RingID ->
-            Ring = 
-                case PreFetchRing of
-                    none ->
-                        {ok, Ring0} = riak_core_ring_manager:get_raw_ring(),
-                        Ring0;
-                    PreFetchRing ->
-                        PreFetchRing
-                end,
+            {ok, Ring} = riak_core_ring_manager:get_raw_ring(),
             case riak_core_ring:check_lastgasp(Ring) of
                 true ->
-                    ?LOG_INFO("Ingoring fresh ring as shutting down"),
+                    ?LOG_INFO("Ignoring fresh ring as shutting down"),
                     ok;
                 false ->
                     maybe_bootstrap_root_ensemble(Ring),

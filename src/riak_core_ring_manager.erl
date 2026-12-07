@@ -403,10 +403,6 @@ handle_call({set_my_ring, RingIn}, _From, State) ->
     State2 = prune_write_notify_ring(Ring, State),
     {reply,ok,State2};
 handle_call(refresh_my_ring, _From, State) ->
-    %% Pompt the claimant before creating a fresh ring for shutdown, so that
-    %% any final actions can be taken
-    ok = riak_core_claimant:pending_close(State#state.raw_ring, get_ring_id()),
-
     %% This node is leaving the cluster so create a fresh ring file
     FreshRing = riak_core_ring:fresh(),
     LastGaspRing = riak_core_ring:set_lastgasp(FreshRing),
