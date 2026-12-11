@@ -22,6 +22,10 @@
 -behaviour(gen_server).
 -behaviour(riak_core_broadcast_handler).
 
+-ifdef(TEST).
+-include_lib("eunit/include/eunit.hrl").
+-endif.
+
 %% API
 -export([start_link/0,
          start_link/1,
@@ -39,6 +43,8 @@
          iterator_close/1,
          put/3,
          merge/3,
+         get_aae/1,
+         get_aae_prefix/2,
          attempt_exchange/1]).
 
 %% riak_core_broadcast_handler callbacks
@@ -55,13 +61,16 @@
 -include_lib("kernel/include/logger.hrl").
 
 -export_type([metadata_iterator/0]).
+-export_type([metadata_prefix/0, prefix_aae_map/0]).
 
 -include("riak_core_metadata.hrl").
 
--define(SERVER, ?MODULE).
 -define(MANIFEST, cluster_meta_manifest).
 -define(MANIFEST_FILENAME, "manifest.dets").
 -define(ETS, metadata_manager_prefixes_ets).
+    % Persistent term used to store prefix -> table references
+    % this is required for backwards compatibility with hashtree-based
+    % exchanges
 
 -record(state, {
           %% identifier used in logical clocks
@@ -72,7 +81,10 @@
 
           %% an ets table to hold iterators opened
           %% by other nodes
-          iterators  :: ets:tab()
+          iterators  :: ets:tab(),
+
+          %% A map of prefixes to maps of hashes
+          aae_map = maps:new() :: master_aae_map()
          }).
 
 -record(metadata_iterator, {
@@ -89,6 +101,10 @@
           ref    :: reference(),
           prefix :: metadata_prefix() | atom() | binary()
          }).
+
+-type master_aae_map() :: #{metadata_prefix() => prefix_aae_map()}.
+-type prefix_aae_map() :: #{metadata_key() => non_neg_integer()}.
+-type state() :: #state{}.
 
 -opaque metadata_iterator() :: #metadata_iterator{}.
 -type remote_iterator()     :: #remote_iterator{}.
@@ -116,7 +132,7 @@ start_link() ->
 %%    * nodename: the node identifier (for use in logical clocks). defaults to node()
 -spec start_link(mm_opts()) -> {ok, pid()} | ignore | {error, term()}.
 start_link(Opts) ->
-    gen_server:start_link({local, ?SERVER}, ?MODULE, [Opts], []).
+    gen_server:start_link({local, ?MODULE}, ?MODULE, [Opts], []).
 
 %% @doc Reads the value for a prefixed key. If the value does not exist `undefined' is
 %% returned. otherwise a Dotted Version Vector Set is returned. When reading the value
@@ -134,8 +150,59 @@ get(Node, PKey) when node() =:= Node ->
 get(Node, {{Prefix, SubPrefix}, _Key}=PKey)
   when (is_binary(Prefix) orelse is_atom(Prefix)) andalso
        (is_binary(SubPrefix) orelse is_atom(SubPrefix)) ->
-    gen_server:call({?SERVER, Node}, {get, PKey}, infinity).
+    gen_server:call({?MODULE, Node}, {get, PKey}, infinity).
 
+%% @doc Sets the value of a prefixed key. The most recently read context (see get/1)
+%% should be passed as the second argument to prevent unneccessary siblings.
+-spec put(metadata_pkey(),
+          metadata_context() | undefined,
+          metadata_value() | metadata_modifier()) -> metadata_object().
+put(PKey, undefined, ValueOrFun) ->
+    %% nil is an empty version vector for dvvset
+    put(PKey, [], ValueOrFun);
+put({{Prefix, SubPrefix}, _Key}=PKey, Context, ValueOrFun)
+  when (is_binary(Prefix) orelse is_atom(Prefix)) andalso
+       (is_binary(SubPrefix) orelse is_atom(SubPrefix)) ->
+    gen_server:call(?MODULE, {put, PKey, Context, ValueOrFun}, infinity).
+
+%% @doc same as merge/2 but merges the object on `Node'
+-spec merge(node(), {metadata_pkey(), undefined | metadata_context()}, metadata_object()) -> boolean().
+merge(Node, {PKey, _Context}, Obj) ->
+    gen_server:call({?MODULE, Node}, {merge, PKey, Obj}, infinity).
+
+-spec get_aae(
+    local|node()
+) ->
+    {ok, list([{metadata_prefix(), non_neg_integer()}])}|locked.
+get_aae(local) ->
+    gen_server:call(?MODULE, get_aae, infinity);
+get_aae(Node) ->
+    RemoteUpdated =
+        erpc:call(
+            Node,
+            erlang,
+            function_exported,
+            [?MODULE, get_aae, 1],
+            5000
+        ),
+    case RemoteUpdated of
+        true ->
+            gen_server:call({?MODULE, Node}, get_aae, infinity);
+        _ ->
+            locked
+    end.
+
+-spec get_aae_prefix(local|node(), metadata_prefix()) -> prefix_aae_map().
+get_aae_prefix(local, Prefix) ->
+    gen_server:call(?MODULE, {get_aae_prefix, Prefix}, infinity);
+get_aae_prefix(Node, Prefix) ->
+    gen_server:call({?MODULE, Node}, {get_aae_prefix, Prefix}, infinity).
+
+%%===================================================================
+%% Legacy iterator API
+%%===================================================================
+%% Required for riak_core_metadata_hashtree/riak_core_metadata_exchange_fsm
+%% Can be removed once migration to riak_core_metadata_map_exchange is complete 
 
 %% @doc Returns a full-prefix iterator: an iterator for all full-prefixes that have keys stored under them
 %% When done with the iterator, iterator_close/1 must be called
@@ -179,21 +246,21 @@ remote_iterator(Node) ->
 %% by having the metadata manager keep track of the actual iterator
 %% (since ets continuations cannot cross node boundaries). When
 %% `Perfix' is not a full prefix, the iterator created iterates all
-%% sub-prefixes under `Prefix'. Otherse, the iterator iterates all keys
+%% sub-prefixes under `Prefix'. Otherwise, the iterator iterates all keys
 %% under a prefix. Once created the rest of the iterator API may be used as usual.
 %% When done with the iterator, iterator_close/1 must be called
 -spec remote_iterator(node(), metadata_prefix() | binary() | atom() | undefined) -> remote_iterator().
 remote_iterator(Node, Prefix) when is_atom(Prefix) or is_binary(Prefix) ->
-    Ref = gen_server:call({?SERVER, Node}, {open_remote_iterator, self(), undefined, Prefix}, infinity),
+    Ref = gen_server:call({?MODULE, Node}, {open_remote_iterator, self(), undefined, Prefix}, infinity),
     #remote_iterator{ref=Ref,prefix=Prefix,node=Node};
 remote_iterator(Node, FullPrefix) when is_tuple(FullPrefix) ->
-    Ref = gen_server:call({?SERVER, Node}, {open_remote_iterator, self(), FullPrefix, undefined}, infinity),
+    Ref = gen_server:call({?MODULE, Node}, {open_remote_iterator, self(), FullPrefix, undefined}, infinity),
     #remote_iterator{ref=Ref,prefix=FullPrefix,node=Node}.
 
 %% @doc advance the iterator by one key, full-prefix or sub-prefix
 -spec iterate(metadata_iterator() | remote_iterator()) -> metadata_iterator() | remote_iterator().
 iterate(It=#remote_iterator{ref=Ref,node=Node}) ->
-    gen_server:call({?SERVER, Node}, {iterate, Ref}, infinity),
+    gen_server:call({?MODULE, Node}, {iterate, Ref}, infinity),
     It;
 iterate(Iterator) ->
     next_iterator(Iterator).
@@ -212,42 +279,24 @@ iterator_prefix(#metadata_iterator{prefix=Prefix}) -> Prefix.
                             {metadata_key(), metadata_object()} |
                             metadata_prefix() | binary() | atom().
 iterator_value(#remote_iterator{ref=Ref,node=Node}) ->
-    gen_server:call({?SERVER, Node}, {iterator_value, Ref}, infinity);
+    gen_server:call({?MODULE, Node}, {iterator_value, Ref}, infinity);
 iterator_value(#metadata_iterator{prefix=undefined,match=undefined,pos=Pos}) -> Pos;
 iterator_value(#metadata_iterator{obj=Obj}) -> Obj.
 
 %% @doc returns true if there are no more keys or prefixes to iterate over
 -spec iterator_done(metadata_iterator() | remote_iterator()) -> boolean().
 iterator_done(#remote_iterator{ref=Ref,node=Node}) ->
-    gen_server:call({?SERVER, Node}, {iterator_done, Ref}, infinity);
+    gen_server:call({?MODULE, Node}, {iterator_done, Ref}, infinity);
 iterator_done(#metadata_iterator{done=Done}) -> Done.
 
 %% @doc Closes the iterator. This function must be called on all open iterators
 -spec iterator_close(metadata_iterator() | remote_iterator()) -> ok.
 iterator_close(#remote_iterator{ref=Ref,node=Node}) ->
-    gen_server:call({?SERVER, Node}, {iterator_close, Ref}, infinity);
+    gen_server:call({?MODULE, Node}, {iterator_close, Ref}, infinity);
 iterator_close(#metadata_iterator{prefix=undefined,match=undefined,tab=Tab}) ->
     ets:safe_fixtable(Tab, false),
     ok;
 iterator_close(It) -> finish_iterator(It).
-
-%% @doc Sets the value of a prefixed key. The most recently read context (see get/1)
-%% should be passed as the second argument to prevent unneccessary siblings.
--spec put(metadata_pkey(),
-          metadata_context() | undefined,
-          metadata_value() | metadata_modifier()) -> metadata_object().
-put(PKey, undefined, ValueOrFun) ->
-    %% nil is an empty version vector for dvvset
-    put(PKey, [], ValueOrFun);
-put({{Prefix, SubPrefix}, _Key}=PKey, Context, ValueOrFun)
-  when (is_binary(Prefix) orelse is_atom(Prefix)) andalso
-       (is_binary(SubPrefix) orelse is_atom(SubPrefix)) ->
-    gen_server:call(?SERVER, {put, PKey, Context, ValueOrFun}, infinity).
-
-%% @doc same as merge/2 but merges the object on `Node'
--spec merge(node(), {metadata_pkey(), undefined | metadata_context()}, metadata_object()) -> boolean().
-merge(Node, {PKey, _Context}, Obj) ->
-    gen_server:call({?SERVER, Node}, {merge, PKey, Obj}, infinity).
 
 %%%===================================================================
 %%% riak_core_broadcast_handler callbacks
@@ -267,13 +316,13 @@ broadcast_data(#metadata_broadcast{pkey=Key, obj=Obj}) ->
 %% the remote copy is merged (possibly generating siblings) and `true' is returned.
 -spec merge({metadata_pkey(), undefined | metadata_context()}, undefined | metadata_object()) -> boolean().
 merge({PKey, _Context}, Obj) ->
-    gen_server:call(?SERVER, {merge, PKey, Obj}, infinity).
+    gen_server:call(?MODULE, {merge, PKey, Obj}, infinity).
 
 %% @doc Returns false if the update (or a causally newer update) has already been
 %% received (stored locally).
 -spec is_stale({metadata_pkey(), metadata_context()}) -> boolean().
 is_stale({PKey, Context}) ->
-    gen_server:call(?SERVER, {is_stale, PKey, Context}, infinity).
+    gen_server:call(?MODULE, {is_stale, PKey, Context}, infinity).
 
 %% @doc returns the object associated with the given key and context (message id) if
 %% the currently stored version has an equal context. otherwise stale is returned.
@@ -308,8 +357,9 @@ graft(Context, Obj) ->
 %% @doc Trigger an exchange
 -spec exchange(node()) -> {ok, pid()} | {error, term()}.
 exchange(Peer) ->
+    Mod = exchange_module(),
     Timeout = app_helper:get_env(riak_core, metadata_exchange_timeout, 60000),
-    case riak_core_metadata_exchange_fsm:start(Peer, Timeout) of
+    case Mod:start(Peer, Timeout) of
         {ok, Pid} ->
             {ok, Pid};
         {error, Reason} ->
@@ -321,8 +371,9 @@ exchange(Peer) ->
 %% @doc Trigger an attempt at an exchange and wait a timeout for it to complete
 -spec attempt_exchange(node()) -> ok.
 attempt_exchange(Peer) ->
+    Mod = exchange_module(),
     Timeout = app_helper:get_env(riak_core, metadata_exchange_timeout, 60000),
-    {ok, Pid} = riak_core_metadata_exchange_fsm:start(Peer, self(), Timeout),
+    {ok, Pid} = Mod:start(Peer, self(), Timeout),
     receive
         complete ->
             ok
@@ -331,6 +382,16 @@ attempt_exchange(Peer) ->
             ?LOG_WARNING("timeout on metadata exchange ~w", [Pid]),
             ok
     end.
+
+-spec exchange_module(
+) -> 
+    riak_core_metadata_exchange_fsm|riak_core_metadata_map_exchange.
+exchange_module() ->
+    application:get_env(
+        riak_core,
+        metadata_exchange_module,
+        riak_core_metadata_exchange_fsm
+    ).
 
 %%%===================================================================
 %%% gen_server callbacks
@@ -346,12 +407,29 @@ init([Opts]) ->
         undefined ->
             {stop, no_data_dir};
         DataRoot ->
-            ?ETS = ets:new(?ETS, [named_table,
-                                  {read_concurrency, true}, {write_concurrency, true}]),
+            lists:foreach(
+                fun({{?MODULE, FullPrefix}, _}) ->
+                    persistent_term:erase({?MODULE, FullPrefix});
+                (_) ->
+                    ok
+                end,
+                persistent_term:get()
+            ),
             Nodename = proplists:get_value(nodename, Opts, node()),
-            State = #state{serverid=Nodename,
-                           data_root=DataRoot,
-                           iterators=new_ets_tab()},
+            ?ETS =
+                ets:new(
+                    ?ETS,
+                    [
+                        named_table,
+                        {read_concurrency, true}
+                    ]
+                ),
+            State =
+                #state{
+                    serverid=Nodename,
+                    data_root=DataRoot,
+                    iterators=new_ets_tab()
+                },
             {ok, _} = init_manifest(State),
             %% TODO: should do this out-of-band from startup so we don't block
             init_from_files(State),
@@ -375,6 +453,18 @@ handle_call({merge, PKey, Obj}, _From, State) ->
 handle_call({get, PKey}, _From, State) ->
     Result = read(PKey),
     {reply, Result, State};
+handle_call(get_aae, _From, State) ->
+    AAESummaryList =
+        maps:fold(
+            fun(Prefix, Map, Acc) ->
+                [{Prefix, erlang:phash2(Map, 1 bsl 32)}|Acc]
+            end,
+            [],
+            State#state.aae_map
+        ),
+    {reply, {ok, AAESummaryList}, State};
+handle_call({get_aae_prefix, Prefix}, _From, State) ->
+    {reply, maps:get(Prefix, State#state.aae_map), State};
 handle_call({open_remote_iterator, Pid, FullPrefix, KeyMatch}, _From, State) ->
     Iterator = new_remote_iterator(Pid, FullPrefix, KeyMatch, State),
     {reply, Iterator, State};
@@ -559,30 +649,50 @@ iterator_match(undefined) ->
 iterator_match(KeyMatch) ->
     {KeyMatch, '_'}.
 
-read_modify_write(PKey, Context, ValueOrFun, State=#state{serverid=ServerId}) ->
+read_modify_write(PKey, Context, ValueOrFun, State) ->
     Existing = read(PKey),
-    Modified = riak_core_metadata_object:modify(Existing, Context, ValueOrFun, ServerId),
-    store(PKey, Modified, State).
+    Modified =
+        riak_core_metadata_object:modify(
+            Existing,
+            Context,
+            ValueOrFun,
+            State#state.serverid
+        ),
+    {Modified, store(PKey, Modified, State)}.
 
 read_merge_write(PKey, Obj, State) ->
     Existing = read(PKey),
     case riak_core_metadata_object:reconcile(Obj, Existing) of
-        false -> {false, State};
+        false ->
+            {false, State};
         {true, Reconciled} ->
-            {_, NewState} = store(PKey, Reconciled, State),
-            {true, NewState}
+            {true, store(PKey, Reconciled, State)}
     end.
 
+-spec store(
+    {metadata_prefix(), metadata_key()}, metadata_object(), state()
+) -> 
+    state().
 store({FullPrefix, Key}=PKey, Metadata, State) ->
     _ = maybe_init_ets(FullPrefix),
     maybe_init_dets(FullPrefix, State#state.data_root),
 
     Objs = [{Key, Metadata}],
-    Hash = riak_core_metadata_object:hash(Metadata),
+    <<H:32/integer, _/binary>> = Hash =
+        riak_core_metadata_object:hash(Metadata),
     ets:insert(ets_tab(FullPrefix), Objs),
     riak_core_metadata_hashtree:insert(PKey, Hash),
     ok = dets_insert(dets_tabname(FullPrefix), Objs),
-    {Metadata, State}.
+
+    PrefixAAEMap = maps:get(FullPrefix, State#state.aae_map, maps:new()),
+    State#state{
+        aae_map =
+            maps:put(
+                FullPrefix,
+                maps:put(Key, H, PrefixAAEMap),
+                State#state.aae_map
+            )
+    }.
 
 read({FullPrefix, Key}) ->
     case ets_tab(FullPrefix) of
@@ -605,41 +715,45 @@ close_manifest() ->
     dets:close(?MANIFEST).
 
 init_from_files(State) ->
-    %% TODO: do this in parallel
     dets_fold_tabnames(fun init_from_file/2, State).
 
+
+-spec init_from_file({?MODULE, metadata_prefix()}, state()) -> state().
 init_from_file(TabName, State) ->
     FullPrefix = dets_tabname_to_prefix(TabName),
     FileName = dets_file(State#state.data_root, FullPrefix),
     {ok, TabName} = dets:open_file(TabName, [{file, FileName}]),
     TabId = init_ets(FullPrefix),
     TabId = dets:to_ets(TabName, TabId),
-    State.
+    AAEMap = maps:from_list(ets:tab2list(TabId)),
+    State#state{aae_map = maps:put(FullPrefix, AAEMap, State#state.aae_map)}.
 
 ets_tab(FullPrefix) ->
-    case ets:lookup(?ETS, FullPrefix) of
-        [] -> undefined;
-        [{FullPrefix, TabId}] -> TabId
-    end.
+    persistent_term:get({?MODULE, FullPrefix}, undefined).
 
 maybe_init_ets(FullPrefix) ->
     case ets_tab(FullPrefix) of
-        undefined -> init_ets(FullPrefix);
-        _TabId -> ok
+        undefined ->
+            init_ets(FullPrefix);
+        _TabId ->
+            ok
     end.
 
 init_ets(FullPrefix) ->
     TabId = new_ets_tab(),
     ets:insert(?ETS, [{FullPrefix, TabId}]),
+    ok = persistent_term:put({?MODULE, FullPrefix}, TabId),
     TabId.
 
 new_ets_tab() ->
-    ets:new(undefined, [{read_concurrency, true}, {write_concurrency, true}]).
+    ets:new(undefined, [{read_concurrency, true}]).
 
 maybe_init_dets(FullPrefix, DataRoot) ->
     case dets:info(dets_tabname(FullPrefix)) of
-        undefined -> init_dets(FullPrefix, DataRoot);
-        _ -> ok
+        undefined ->
+            init_dets(FullPrefix, DataRoot);
+        _ ->
+            ok
     end.
 
 init_dets(FullPrefix, DataRoot) ->
@@ -685,9 +799,13 @@ dets_filename_trailer_part(Part) when is_binary(Part)->
     "0".
 
 dets_fold_tabnames(Fun, Acc0) ->
-    dets:foldl(fun({_FullPrefix, TabName, _FileName}, Acc) ->
-                       Fun(TabName, Acc)
-               end, Acc0, ?MANIFEST).
+    dets:foldl(
+        fun({_FullPrefix, TabName, _FileName}, Acc) ->
+            Fun(TabName, Acc)
+        end,
+        Acc0,
+        ?MANIFEST
+    ).
 
 data_root(Opts) ->
     case proplists:get_value(data_dir, Opts) of
@@ -700,3 +818,51 @@ default_data_root() ->
         {ok, PRoot} -> filename:join(PRoot, "cluster_meta");
         undefined -> undefined
     end.
+
+
+%% ===================================================================
+%% Unit tests
+%% ===================================================================
+-ifdef(TEST).
+
+map_hash_test() ->
+    map_hash_tester(31),
+    map_hash_tester(33).
+
+%% @doc
+%% Construct a map in different ways, and confirm it still hashes to the same
+%% value.  Need to be able to rely on maps hashing to a consistent value if the
+%% contents are the same.
+map_hash_tester(MapSize) ->
+    LS =
+        lists:map(
+            fun(I) -> {I, rand:uniform(1000), foo} end,
+            lists:seq(1, MapSize)
+        ),
+    LS1 = lists:map(fun({A, B, C}) -> {A, {B, C}} end, lists:keysort(1, LS)),
+    LS2 = lists:map(fun({A, B, C}) -> {A, {B, C}} end, lists:keysort(2, LS)),
+    MS1A = maps:from_list(LS1),
+    MS2A = maps:from_list(LS2),
+    MS1B =
+        lists:foldl(
+            fun({K, V}, Acc) -> maps:put(K, V, Acc) end,
+            maps:new(),
+            LS1
+        ),
+    MS2B =
+        lists:foldl(
+            fun({K, V}, Acc) -> maps:put(K, V, Acc) end,
+            maps:new(),
+            LS2
+        ),
+    H1A = erlang:phash2(MS1A, 1 bsl 32),
+    H2A = erlang:phash2(MS2A, 1 bsl 32),
+    H1B = erlang:phash2(MS1B, 1 bsl 32),
+    H2B = erlang:phash2(MS2B, 1 bsl 32),
+
+    ?assertMatch(H1A, H2A),
+    ?assertMatch(H1A, H1B),
+    ?assertMatch(H1A, H2B).
+
+
+-endif.
