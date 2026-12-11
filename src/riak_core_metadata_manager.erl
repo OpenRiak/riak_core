@@ -206,12 +206,6 @@ get_aae_prefix(local, Prefix) ->
 get_aae_prefix(Node, Prefix) ->
     gen_server:call({?MODULE, Node}, {get_aae_prefix, Prefix}, infinity).
 
-%%===================================================================
-%% Legacy iterator API
-%%===================================================================
-%% Required for riak_core_metadata_hashtree/riak_core_metadata_exchange_fsm
-%% Can be removed once migration to riak_core_metadata_map_exchange is complete 
-
 %% @doc Returns a full-prefix iterator: an iterator for all full-prefixes that have keys stored under them
 %% When done with the iterator, iterator_close/1 must be called
 -spec iterator() -> metadata_iterator().
