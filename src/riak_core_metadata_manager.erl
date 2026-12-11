@@ -55,8 +55,16 @@
          exchange/1]).
 
 %% gen_server callbacks
--export([init/1, handle_call/3, handle_cast/2, handle_info/2,
-         terminate/2, code_change/3]).
+-export(
+    [
+        init/1,
+        handle_continue/2,
+        handle_call/3,
+        handle_cast/2,
+        handle_info/2,
+        terminate/2
+    ]
+).
 
 -include_lib("kernel/include/logger.hrl").
 
@@ -397,11 +405,6 @@ exchange_module() ->
 %%% gen_server callbacks
 %%%===================================================================
 
-%% @private
--spec init([mm_opts()]) -> {ok, #state{}} |
-                           {ok, #state{}, non_neg_integer() | infinity} |
-                           ignore |
-                           {stop, term()}.
 init([Opts]) ->
     case data_root(Opts) of
         undefined ->
@@ -430,20 +433,13 @@ init([Opts]) ->
                     data_root=DataRoot,
                     iterators=new_ets_tab()
                 },
-            {ok, _} = init_manifest(State),
-            %% TODO: should do this out-of-band from startup so we don't block
-            init_from_files(State),
-            {ok, State}
+            {ok, State, {continue, init}}
     end.
 
-%% @private
--spec handle_call(term(), {pid(), term()}, #state{}) ->
-                         {reply, term(), #state{}} |
-                         {reply, term(), #state{}, non_neg_integer()} |
-                         {noreply, #state{}} |
-                         {noreply, #state{}, non_neg_integer()} |
-                         {stop, term(), term(), #state{}} |
-                         {stop, term(), #state{}}.
+handle_continue(init, State) ->
+    {ok, _} = init_manifest(State),
+    {noreply, init_from_files(State)}.
+
 handle_call({put, PKey, Context, ValueOrFun}, _From, State) ->
     {Result, NewState} = read_modify_write(PKey, Context, ValueOrFun, State),
     {reply, Result, NewState};
@@ -508,11 +504,6 @@ handle_info({'DOWN', ItRef, process, _Pid, _Reason}, State) ->
 terminate(_Reason, _State) ->
     close_dets_tabs(),
     ok = close_manifest().
-
-%% @private
--spec code_change(term() | {down, term()}, #state{}, term()) -> {ok, #state{}}.
-code_change(_OldVsn, State, _Extra) ->
-    {ok, State}.
 
 %%%===================================================================
 %%% Internal functions
@@ -725,7 +716,16 @@ init_from_file(TabName, State) ->
     {ok, TabName} = dets:open_file(TabName, [{file, FileName}]),
     TabId = init_ets(FullPrefix),
     TabId = dets:to_ets(TabName, TabId),
-    AAEMap = maps:from_list(ets:tab2list(TabId)),
+    AAEMap =
+        lists:foldl(
+            fun({Key, Metadata}, MAcc) ->
+                <<H:32/integer, _Rest/binary>> =
+                    riak_core_metadata_object:hash(Metadata),
+                maps:put(Key, H, MAcc)
+            end,
+            maps:new(),
+            ets:tab2list(TabId)
+        ),
     State#state{aae_map = maps:put(FullPrefix, AAEMap, State#state.aae_map)}.
 
 ets_tab(FullPrefix) ->
@@ -863,6 +863,47 @@ map_hash_tester(MapSize) ->
     ?assertMatch(H1A, H2A),
     ?assertMatch(H1A, H1B),
     ?assertMatch(H1A, H2B).
+
+-define(PF1, {<<"test">>, <<"pf1">>}).
+-define(PF2, {<<"test">>, <<"pf2">>}).
+-define(K1, <<"key1">>).
+-define(K2, <<"key2">>).
+
+from_file_test() ->
+    Dir = atom_to_list(node()),
+    case length(Dir) of
+        0 -> exit(no_dir); %% make sure we don't do something stupid below
+        _ -> ok
+    end,
+    application:set_env(
+        riak_core,
+        metadata_exchange_module,
+        riak_core_metadata_map_exchange
+    ),
+    os:cmd("mkdir " ++ Dir),
+    os:cmd("rm -rf " ++ Dir ++ "/"),
+    {ok, Mgr} = start_link([{data_dir, Dir}, {node_name, node()}]),
+    TreeDir = Dir ++ "/trees",
+    {ok, Tree} = riak_core_metadata_hashtree:start_link(TreeDir),
+    {ok, Bcst} = riak_core_broadcast:start_link([node()], [], [], []),
+    unlink(Bcst),
+    unlink(Tree),
+    unlink(Mgr),
+    put({?PF1, ?K1}, undefined, v1),
+    put({?PF2, ?K2}, undefined, v2),
+    put({?PF1, ?K1}, undefined, v1),
+    put({?PF2, ?K2}, undefined, v2),
+    {ok, HL} = get_aae(local),
+    ?assertMatch(2, length(HL)),
+    ok = gen_server:stop(Mgr),
+    % io:format(user, "~0p~n", [os:cmd("ls -lt " ++ Dir)]),
+    {ok, Mgr2} = start_link([{data_dir, Dir}, {node_name, node()}]),
+    {ok, HL2} = get_aae(local),
+    ?assertMatch(2, length(HL2)),
+    ?assertMatch(HL, HL2),
+    ok = gen_server:stop(Mgr2),
+    exit(Tree, kill),
+    exit(Bcst, kill).
 
 
 -endif.
