@@ -58,7 +58,6 @@
 -export(
     [
         init/1,
-        handle_continue/2,
         handle_call/3,
         handle_cast/2,
         handle_info/2,
@@ -427,12 +426,9 @@ init([Opts]) ->
                     data_root=DataRoot,
                     iterators=new_ets_tab()
                 },
-            {ok, State, {continue, init}}
+            {ok, _} = init_manifest(State),
+            {ok, init_from_files(State)}
     end.
-
-handle_continue(init, State) ->
-    {ok, _} = init_manifest(State),
-    {noreply, init_from_files(State)}.
 
 handle_call({put, PKey, Context, ValueOrFun}, _From, State) ->
     {Result, NewState} = read_modify_write(PKey, Context, ValueOrFun, State),
