@@ -124,7 +124,7 @@ start(Peer, RemoteFunctions, Inform, Timeout) ->
     undefined|pid(),
     pos_integer()
 ) -> 
-    ok.
+    ok | {error, locked}.
 exchange(Peer, RemoteFunctions, Inform, _Timeout) ->
     riak_core_stat:update(metadata_map_exchange_started),
     case root_compare(RemoteFunctions) of
@@ -152,7 +152,9 @@ exchange(Peer, RemoteFunctions, Inform, _Timeout) ->
                             0
                         ),
                     reply(Inform, Peer, {LocalFixes, RemoteFixes})
-            end
+            end;
+        remote_locked ->
+            {error, locked}
     end.
 
 -spec root_compare(
@@ -161,13 +163,18 @@ exchange(Peer, RemoteFunctions, Inform, _Timeout) ->
     {
         list({metadata_prefix(), non_neg_integer()}),
         list({metadata_prefix(), non_neg_integer()})
-    }.
+    } | 
+    remote_locked.
 root_compare(RemoteFunctions) ->
     LocalGHFun = element(3, ?LOCAL_FUNCTIONS),
     RemoteGHFun = element(3, RemoteFunctions),
     {ok, LocalHashes} = LocalGHFun(),
-    {ok, RemoteHashes} = RemoteGHFun(),
-    {lists:sort(LocalHashes), lists:sort(RemoteHashes)}.
+    case RemoteGHFun() of
+        {ok, RemoteHashes} ->
+            {lists:sort(LocalHashes), lists:sort(RemoteHashes)};
+        locked ->
+            remote_locked
+    end.
 
 -spec exchange_by_prefix(
     list({metadata_prefix(), non_neg_integer()}),

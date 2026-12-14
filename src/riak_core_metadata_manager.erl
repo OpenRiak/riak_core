@@ -375,6 +375,8 @@ attempt_exchange(Peer) ->
     Mod = exchange_module(),
     Timeout = app_helper:get_env(riak_core, metadata_exchange_timeout, 60000),
     {ok, Pid} = Mod:start(Peer, self(), Timeout),
+        % Note: the Timeout is ignored in riak_core_metadata_map_exchange, it
+        % will continue to run even if a response is not received in timeout.
     receive
         complete ->
             ok
