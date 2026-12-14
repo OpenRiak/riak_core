@@ -185,13 +185,22 @@ get_aae(local) ->
     gen_server:call(?MODULE, get_aae, infinity);
 get_aae(Node) ->
     RemoteUpdated =
-        erpc:call(
-            Node,
-            erlang,
-            function_exported,
-            [?MODULE, get_aae, 1],
-            5000
-        ),
+        try
+            erpc:call(
+                Node,
+                erlang,
+                function_exported,
+                [?MODULE, get_aae, 1],
+                5000
+            )
+        catch
+            _:{erpc, noconnection} ->
+                ?LOG_WARNING(
+                    "Attempt to connect to unavailable remote node ~w",
+                    [Node]
+                ),
+                noconnection
+        end,
     case RemoteUpdated of
         true ->
             gen_server:call({?MODULE, Node}, get_aae, infinity);
