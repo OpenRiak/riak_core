@@ -126,6 +126,7 @@ start(Peer, RemoteFunctions, Inform, Timeout) ->
 ) -> 
     ok.
 exchange(Peer, RemoteFunctions, Inform, _Timeout) ->
+    riak_core_stat:update(metadata_map_exchange_started),
     case root_compare(RemoteFunctions) of
         {LHL1, RHL1} when LHL1 == RHL1 ->
             reply(Inform, Peer, in_sync);
@@ -267,12 +268,15 @@ exchange_for_prefix(PF, LocalFuns, RemoteFuns, FCnt) ->
 ) -> 
     ok.
 reply(undefined, Peer, in_sync) ->
+    riak_core_stat:update(metadata_map_exchange_insync),
     ?LOG_DEBUG(
         "Metadata exchange from ~w with peer ~w was in sync",
         [node(), Peer]
     ),
     ok;
 reply(undefined, Peer, {LF, RF}) ->
+    riak_core_stat:update({metadata_map_exchange_local_repair, LF}),
+    riak_core_stat:update({metadata_map_exchange_remote_repair, RF}),
     ?LOG_INFO(
         "Metadata exchange from ~w with peer ~w was resulted in "
         "local_fixes=~w remote_fixes=~w",
