@@ -151,6 +151,22 @@
   {commented, "$(platform_etc_dir)/cacertfile.pem"}
 ]}.
 
+%% @doc Enable or disable ip-based handoff API.  If disabled no listener will
+%% be started for ip-based handoff, so all nodes within the cluster must
+%% prefer the use of handoff over the Erlang distribution protocol.
+{mapping, "handoff_listener", "riak_core.handoff_listener", [
+    {datatype, flag},
+    {default, on}
+]}.
+
+%% @doc Prefer either the erlang distribution protocol (dp) or IP-based handoff
+%% (ip) when this node is a sender of handoffs.  Preferring IP-based handoffs
+%% will require all nodes in the cluster to have a handoff_listener enabled.
+{mapping, "handoff_preference", "riak_core.handoff_preference", [
+    {datatype, {enum, [dp, ip, ip_only]}},
+    {default, ip}
+]}.
+
 %% @doc handoff.ip is the network address that Riak binds to for
 %% intra-cluster data handoff.
 {mapping, "handoff.ip", "riak_core.handoff_ip", [

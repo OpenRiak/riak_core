@@ -68,9 +68,6 @@
 
 %% this can be overridden with riak_core handoff_concurrency
 -define(HANDOFF_CONCURRENCY,2).
--define(HO_EQ(HOA, HOB),
-        HOA#handoff_status.mod_src_tgt == HOB#handoff_status.mod_src_tgt
-        andalso HOA#handoff_status.timestamp == HOB#handoff_status.timestamp).
 
 %%%===================================================================
 %%% API
@@ -95,12 +92,20 @@ add_outbound(HOType,Module,SrcIdx,TargetIdx,Node,VnodePid,Opts) ->
                             infinity)
     end.
 
-add_inbound(SSLOpts) ->
+-spec add_inbound(
+    {ip, [ssl:tls_option()]} | {dp, node()}
+) ->
+    {ok, pid()} | {error, max_concurrency}.
+add_inbound(TransportOpts) ->
     case application:get_env(riak_core, disable_inbound_handoff) of
         {ok, true} ->
             {error, max_concurrency};
         _ ->
-            gen_server:call(?MODULE,{add_inbound,SSLOpts},infinity)
+            gen_server:call(
+                ?MODULE,
+                {add_inbound, TransportOpts},
+                infinity
+            )
     end.
 
 %% @doc Initiate a transfer from `SrcPartition' to `TargetPartition'
@@ -177,11 +182,11 @@ handle_call({add_outbound,Type,Mod,SrcIdx,TargetIdx,Node,Pid,Opts},_From,
         Error ->
             {reply, Error, State}
     end;
-handle_call({add_inbound,SSLOpts},_From,State=#state{handoffs=HS}) ->
-    case receive_handoff(SSLOpts) of
-        {ok,Handoff=#handoff_status{transport_pid=Receiver}} ->
+handle_call({add_inbound, TransportOpts}, _From, State=#state{handoffs=HS}) ->
+    case receive_handoff(TransportOpts) of
+        {ok, Handoff=#handoff_status{transport_pid=Receiver}} ->
             HS2 = HS ++ [Handoff],
-            {reply, {ok,Receiver}, State#state{handoffs=HS2}};
+            {reply, {ok, Receiver}, State#state{handoffs=HS2}};
         Error ->
             {reply, Error, State}
     end;
@@ -498,10 +503,20 @@ get_concurrency_limit () ->
 
 %% true if handoff_concurrency (inbound + outbound) hasn't yet been reached
 handoff_concurrency_limit_reached () ->
-    Receivers=supervisor:count_children(riak_core_handoff_receiver_sup),
-    Senders=supervisor:count_children(riak_core_handoff_sender_sup),
-    ActiveReceivers=proplists:get_value(active,Receivers),
-    ActiveSenders=proplists:get_value(active,Senders),
+    ActiveReceivers = 
+        proplists:get_value(
+            active,
+            supervisor:count_children(riak_core_handoff_receiver_ip_sup)
+        ) +
+        proplists:get_value(
+            active,
+            supervisor:count_children(riak_core_handoff_receiver_dp_sup)
+        ),
+    ActiveSenders =
+        proplists:get_value(
+            active,
+            supervisor:count_children(riak_core_handoff_sender_sup)
+        ),
     get_concurrency_limit() =< (ActiveReceivers + ActiveSenders).
 
 send_handoff(HOType, ModSrcTarget, Node, Pid, HS,Opts) ->
@@ -602,25 +617,58 @@ send_handoff(HOType, {Mod, Src, Target}, Node, Vnode, HS, {Filter, FilterModFun}
     end.
 
 %% spawn a receiver process
-receive_handoff (SSLOpts) ->
+-spec receive_handoff(
+    {ip, [ssl:tls_option()]} | {dp, node()}
+) -> 
+    {ok, #handoff_status{}} | {error, max_concurrency}.
+receive_handoff (TransportOpts) ->
     case handoff_concurrency_limit_reached() of
         true ->
             {error, max_concurrency};
         false ->
-            {ok,Pid}=riak_core_handoff_receiver_sup:start_receiver(SSLOpts),
+            %% Start a new receiver based on passed options, and return
+            %% handoff_status record.
+            %% 
+            %% Handoff manager will monitor the receiver PID and remove the
+            %% handoff status should a process with that reference terminate.
+            %% 
+            %% The handoff receiver should terminate eventually to tidy up
+            %% state e.g. it should timeout should the sender expire.
+            %% 
+            %% There is no negotiated termination of handoffs, the
+            %% handoff_manager relies on monitor to detect the failure of end
+            %% of both inbound and outbound transfers
+
+            Pid =
+                case TransportOpts of
+                    {ip, SSLOpts} ->
+                        {ok, P} =
+                            riak_core_handoff_receiver_ip_sup:start_receiver(
+                                SSLOpts
+                            ),
+                        P;
+                    {dp, Peer} ->
+                        {ok, P} =
+                            riak_core_handoff_receiver_dp_sup:start_receiver(
+                                Peer
+                            ),
+                        P
+                end,
             PidM = monitor(process, Pid),
 
-            %% successfully started up a new receiver
-            {ok, #handoff_status{ transport_pid=Pid,
-                                  transport_mon=PidM,
-                                  direction=inbound,
-                                  timestamp=os:timestamp(),
-                                  src_node=undefined,
-                                  target_node=undefined,
-                                  status=[],
-                                  stats=dict:new(),
-                                  req_origin=none
-                                }
+            {
+                ok, 
+                #handoff_status{
+                    transport_pid = Pid,
+                    transport_mon = PidM,
+                    direction = inbound,
+                    timestamp = os:timestamp(),
+                    src_node = undefined,
+                    target_node = undefined,
+                    status = [],
+                    stats = dict:new(),
+                    req_origin = none
+                }
             }
     end.
 
@@ -716,9 +764,10 @@ handoff_test_ () ->
       %% called when the tests start and complete...
       fun () ->
               {ok, ManPid} = start_link(),
-              {ok, RSupPid} = riak_core_handoff_receiver_sup:start_link(),
+              {ok, RSupPid} = riak_core_handoff_receiver_ip_sup:start_link(),
+              {ok, DSupPid} = riak_core_handoff_receiver_dp_sup:start_link(),
               {ok, SSupPid} = riak_core_handoff_sender_sup:start_link(),
-              [ManPid, RSupPid, SSupPid]
+              [ManPid, RSupPid, DSupPid, SSupPid]
       end,
       fun (PidList) -> lists:foreach(fun(Pid) -> exit(Pid, kill) end, PidList) end,
 
@@ -732,9 +781,14 @@ simple_handoff () ->
 
     %% clear handoff_concurrency and make sure a handoff fails
     ?assertEqual(ok,set_concurrency(0)),
-    ?assertEqual({error,max_concurrency},add_inbound([])),
-    ?assertEqual({error,max_concurrency},add_outbound(ownership,riak_kv_vnode,
-                                                      0,node(),self(),[])),
+    ?assertEqual(
+        {error,max_concurrency},
+        add_inbound({ip, []})
+    ),
+    ?assertEqual(
+        {error,max_concurrency},
+        add_outbound(ownership, riak_kv_vnode, 0, node(), self(),[])
+    ),
 
     %% allow for a single handoff
     ?assertEqual(ok,set_concurrency(1)),
@@ -749,7 +803,7 @@ config_disable () ->
 
     ?assertEqual([], status()),
 
-    Res = add_inbound([]),
+    Res = add_inbound({ip, []}),
     ?assertMatch({ok, _}, Res),
     {ok, Pid} = Res,
 
@@ -778,13 +832,13 @@ config_disable () ->
     Status0 = fun() -> length(status()) =:= 0 end,
     ?assertEqual(ok, wait_until(Status0, 500, 1)),
 
-    ?assertEqual({error, max_concurrency}, add_inbound([])),
+    ?assertEqual({error, max_concurrency}, add_inbound({ip, []})),
 
     ?assertEqual(ok, handoff_enable(inbound)),
     ?assertEqual(ok, handoff_enable(outbound)),
     ?assertEqual(0, length(status())),
 
-    ?assertMatch({ok, _}, add_inbound([])),
+    ?assertMatch({ok, _}, add_inbound({ip, []})),
     ?assertEqual(1, length(status())).
 
 %% Copied from riak_test's rt.erl:

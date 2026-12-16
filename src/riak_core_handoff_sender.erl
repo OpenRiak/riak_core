@@ -53,6 +53,8 @@
 
 -type filter_fun() :: fun((term()) -> boolean()).
 -type encoder_fun() :: fun((term(), term()) -> corrupted|ignore|binary()).
+-type send_mod() :: gen_tcp|ssl|edp.
+-type send_dev() :: gen_tcp:socket()|pid().
 
 
 %% Accumulator for the visit item HOF
@@ -64,10 +66,10 @@
           encoder              :: encoder_fun(),
           module               :: module(),
           parent               :: pid(),
-          socket               :: any(),
+          socket               :: send_dev(),
           src_target           :: {non_neg_integer(), non_neg_integer()},
           stats                :: #ho_stats{},
-          tcp_mod              :: module(),
+          tcp_mod              :: send_mod(),
 
           total_objects        :: non_neg_integer(),
           total_bytes          :: non_neg_integer(),
@@ -104,11 +106,10 @@
 %%%===================================================================
 
 start_link(TargetNode, Module, {Type, Opts}, Vnode) ->
-    SslOpts = get_handoff_ssl_options(),
     Pid = 
         spawn_link(
             fun()->
-                start_fold(TargetNode, Module, {Type, Opts}, Vnode, SslOpts)
+                start_fold(TargetNode, Module, {Type, Opts}, Vnode)
             end
         ),
     {ok, Pid}.
@@ -117,7 +118,7 @@ start_link(TargetNode, Module, {Type, Opts}, Vnode) ->
 %%% Private
 %%%===================================================================
 
-start_fold(TargetNode, Module, {Type, Opts}, ParentPid, SslOpts) ->
+start_fold(TargetNode, Module, {Type, Opts}, ParentPid) ->
     SrcNode = node(),
     SrcPartition = get_src_partition(Opts),
     TargetPartition = get_target_partition(Opts),
@@ -135,33 +136,12 @@ start_fold(TargetNode, Module, {Type, Opts}, ParentPid, SslOpts) ->
 
         Filter = get_filter(Opts),
         Encoder = get_encoder(Module, Type, {TargetNode, TargetPartition}),
-        [_Name,Host] = string:tokens(atom_to_list(TargetNode), "@"),
-        {ok, Port} = get_handoff_port(TargetNode),
-        TNHandoffIP =
-        case get_handoff_ip(TargetNode) of
-            error ->
-                Host;
-            {ok, "0.0.0.0"} ->
-                Host;
-            {ok, Other} ->
-                Other
-        end,
-        SockOpts = [binary, {packet, 4}, {header,1}, {active, false}],
-        {Socket, TcpMod} =
-            if SslOpts /= [] ->
-                {ok, Skt} =
-                    ssl:connect(
-                        TNHandoffIP, Port, SslOpts ++ SockOpts, 15000),
-                {Skt, ssl};
-            true ->
-                {ok, Skt} =
-                gen_tcp:connect(TNHandoffIP, Port, SockOpts, 15000),
-                {Skt, gen_tcp}
-            end,
 
+        {TcpMod, Socket} = send_init(TargetNode),
+        
         Config = [{vnode_mod, Module}, {partition, TargetPartition}],
         ConfigBin = term_to_binary(Config),
-        ok = TcpMod:send(Socket, <<?PT_MSG_CONFIGURE:8, ConfigBin/binary>>),
+        ok = send_bin(TcpMod, Socket, <<?PT_MSG_CONFIGURE:8, ConfigBin/binary>>),
 
         StartFoldTime = os:timestamp(),
         Stats = #ho_stats{interval_end=future_now(get_status_interval())},
@@ -267,7 +247,7 @@ start_fold(TargetNode, Module, {Type, Opts}, ParentPid, SslOpts) ->
                     TargetNode, TargetPartition]),
 
         M = <<?PT_MSG_INIT:8,TargetPartition:160/integer>>,
-        ok = TcpMod:send(Socket, M),
+        ok = send_bin(TcpMod, Socket, M),
 
         Req = 
             riak_core_util:make_fold_req(
@@ -322,6 +302,7 @@ start_fold(TargetNode, Module, {Type, Opts}, ParentPid, SslOpts) ->
                     [SrcPartition, Module]),
                 case send_sync(TcpMod, Socket, RecvTimeout) of
                     ok ->
+                        ok = send_close(TcpMod, Socket),
                         ok;
                     {error, DirectionE, timeout} -> 
                         ?LOG_ERROR(
@@ -553,21 +534,22 @@ send_objects(ItemsReverseList, Acc) ->
 
     Items = lists:reverse(ItemsReverseList),
 
-    #ho_acc{ack=Ack,
-            module=Module,
-            socket=Socket,
-            src_target={SrcPartition, TargetPartition},
-            stats=Stats,
-            tcp_mod=TcpMod,
-            acksync_threshold=AckSyncThreshold,
-            acklog_threshold=AckLogThreshold,
-            acklog_last=AckLogLast,
-            rcv_timeout=RecvTimeout,
-            type=Type,
-            total_objects=TotalObjects,
-            total_bytes=TotalBytes,
-            item_queue_length=NObjects
-           } = Acc,
+    #ho_acc{
+        ack=Ack,
+        module=Module,
+        socket=Socket,
+        src_target={SrcPartition, TargetPartition},
+        stats=Stats,
+        tcp_mod=TcpMod,
+        acksync_threshold=AckSyncThreshold,
+        acklog_threshold=AckLogThreshold,
+        acklog_last=AckLogLast,
+        rcv_timeout=RecvTimeout,
+        type=Type,
+        total_objects=TotalObjects,
+        total_bytes=TotalBytes,
+        item_queue_length=NObjects
+    } = Acc,
 
     ObjectList = term_to_binary(Items),
     BatchSize = byte_size(ObjectList),
@@ -625,23 +607,30 @@ send_objects(ItemsReverseList, Acc) ->
     Stats3 =
         maybe_send_status({Module, SrcPartition, TargetPartition}, Stats2),
 
-    case TcpMod:send(Socket, M) of
+    case send_bin(TcpMod, Socket, M) of
         ok ->
-            Acc0#ho_acc{ack=Ack+1, error=ok, stats=Stats3,
-                       total_objects=TotalObjects+BatchCount,
-                       total_bytes=TotalBytes+NumBytes,
-                       keepalive_next=next_keepalive_time(),
-                       item_queue=[],
-                       item_queue_length=0,
-                       item_queue_byte_size=0};
+            Acc0#ho_acc{
+                ack=Ack+1,
+                error=ok,
+                stats=Stats3,
+                total_objects=TotalObjects+BatchCount,
+                total_bytes=TotalBytes+NumBytes,
+                keepalive_next=next_keepalive_time(),
+                item_queue=[],
+                item_queue_length=0,
+                item_queue_byte_size=0
+            };
         {error, SendFailure} ->
             ?LOG_ERROR(
                 "Send batch returned error ~w "
                 "between src_partition=~p trg_partition=~p "
                 "type=~w module=~w ",
-                [SendFailure,
-                    SrcPartition, TargetPartition,
-                    Type, Module]
+                [
+                    SendFailure,
+                    SrcPartition,
+                    TargetPartition,
+                    Type,
+                    Module]
             ),
             throw_error(Acc0#ho_acc{stats=Stats3}, {error, SendFailure})
     end.
@@ -653,23 +642,14 @@ throw_error(Acc, {error, Reason}) ->
     throw(Acc#ho_acc{error={error, Reason}, item_queue=[]}).
 
 get_handoff_ip(Node) when is_atom(Node) ->
-    case riak_core_util:safe_rpc(
-            Node,
-            riak_core_handoff_listener,
-            get_handoff_ip,
-            [], 
-            infinity) of
-        {badrpc, _} ->
-            error;
-        Res ->
-            Res
-    end.
+    erpc:call(Node, riak_core_handoff_listener, get_handoff_ip, [], infinity).
 
 get_handoff_port(Node) when is_atom(Node) ->
-    riak_core_gen_server:call(
+    gen_server:call(
         {riak_core_handoff_listener, Node},
         handoff_port,
-        infinity).
+        infinity
+    ).
 
 get_handoff_ssl_options() ->
     case app_helper:get_env(riak_core, handoff_ssl_options, []) of
@@ -714,7 +694,7 @@ get_receiver_handoff_timeout() ->
     %% processing or receiving messages, it will timeout.  So if the sender
     %% is non-performant it must send a keepalive (sync) message before this
     %% timeout is breached
-    (riak_core_handoff_receiver:get_handoff_timeout() div 1000).
+    (riak_core_handoff_receiver_ip:get_handoff_timeout() div 1000).
 
 -spec next_keepalive_time() -> erlang:timestamp().
 next_keepalive_time() ->
@@ -809,11 +789,15 @@ get_encoder(Module, Type, Target) ->
     end.
 
 -spec send_sync(
-    module(), gen_tcp:socket(), pos_integer()) -> ok|{error, snd|recv, any()}.
-send_sync(TcpMod, Socket, RecvTimeout) ->
+    send_mod(),
+    send_dev(),
+    pos_integer()
+) -> 
+    ok|{error, snd|recv, any()}.
+send_sync(TcpMod, Socket, RcvTimeout) when TcpMod == ssl; TcpMod == gen_tcp ->
     case TcpMod:send(Socket, <<?PT_MSG_SYNC:8, "sync">>) of
         ok ->
-            case TcpMod:recv(Socket, 0, RecvTimeout) of
+            case TcpMod:recv(Socket, 0, RcvTimeout) of
                 {ok,[?PT_MSG_SYNC|<<"sync">>]} ->
                     ok;
                 {error, Reason} ->
@@ -821,6 +805,112 @@ send_sync(TcpMod, Socket, RecvTimeout) ->
             end;
         {error, Reason} ->
             {error, snd, Reason}
+    end;
+send_sync(edp, Pid, RcvTimeout) when is_pid(Pid) ->
+    riak_core_handoff_receiver_dp:call_message(
+        Pid,
+        ?PT_MSG_SYNC,
+        <<"sync">>,
+        RcvTimeout
+    ).
+
+-spec send_close(send_mod(), send_dev()) -> ok.
+send_close(TcpMod, _Socket) when TcpMod == ssl; TcpMod == gen_tcp ->
+    %% No formal close with TCP methods - close detected remotely due to TCP
+    %% close
+    ok;
+send_close(edp, Pid) when is_pid(Pid) ->
+    riak_core_handoff_receiver_dp:complete(Pid).
+
+-spec send_bin(send_mod(), send_dev(), binary()) -> ok | {error, term()}.
+send_bin(TcpMod, Socket, Data) when TcpMod == ssl; TcpMod == gen_tcp ->
+    TcpMod:send(Socket, Data);
+send_bin(edp, Pid, <<MsgCode:8/integer, Msg/binary>>) when is_pid(Pid) ->
+    riak_core_handoff_receiver_dp:cast_message(Pid, MsgCode, Msg).
+
+-spec send_init(node()) -> {send_mod(), send_dev()}.
+send_init(TargetNode) ->
+    {SendMethod, SendOptions} = send_method(TargetNode),
+    {SendMethod, send_init(TargetNode, SendMethod, SendOptions)}.
+
+-spec send_init(
+    node(),
+    send_mod(),
+    [ssl:tls_client_option()]
+) -> 
+    send_dev().
+send_init(TargetNode, Mod, SslOpts) when Mod == gen_tcp; Mod == ssl ->
+    [_Name, Host] = string:tokens(atom_to_list(TargetNode), "@"),
+    TNHandoffIP =
+        case get_handoff_ip(TargetNode) of
+            {error, listener_disabled} ->
+                ?LOG_ERROR(
+                    "Failure to fetch handoff IP as ip preferred but remote "
+                    "listener on ~w disabled",
+                    [TargetNode]
+                ),
+                exit({shutdown, invalid_configuration});
+            {ok, "0.0.0.0"} ->
+                Host;
+            {ok, Other} ->
+                Other
+        end,
+    {ok, Port} = get_handoff_port(TargetNode),
+    SockOpts = [binary, {packet, 4}, {header,1}, {active, false}],
+    {ok, Socket} =
+        case Mod of
+            ssl ->
+                ssl:connect(
+                    TNHandoffIP,
+                    Port,
+                    SslOpts ++ SockOpts,
+                    15000
+                );
+            gen_tcp ->
+                gen_tcp:connect(
+                    TNHandoffIP,
+                    Port,
+                    SockOpts,
+                    15000
+                )
+        end,
+    Socket;
+send_init(TargetNode, edp, []) ->
+    {ok, Pid} =
+        erpc:call(
+            TargetNode,
+            riak_core_handoff_manager,
+            add_inbound,
+            [{dp, node()}]
+        ),
+    ?LOG_INFO(
+        "Started new inbound receiver ~w on ~w for ~w",
+        [Pid, TargetNode, self()]
+    ),
+    Pid.
+
+-spec send_method(node()) -> {send_mod(), [ssl:tls_option()]}.
+send_method(TargetNode) ->
+    LocalPreference =
+        application:get_env(riak_core, handoff_preference, ip),
+    RemotePreference =
+        erpc:call(
+            TargetNode,
+            application,
+            get_env,
+            [riak_core, handoff_preference, ip_only]
+        ),
+    case {LocalPreference, RemotePreference} of
+        {dp, RemotePreference} when RemotePreference =/= ip_only ->
+            {edp, []};
+        _ ->
+            SslOpts = get_handoff_ssl_options(),
+            case SslOpts of
+                [] ->
+                    {gen_tcp, []};
+                SslOpts ->
+                    {ssl, SslOpts}
+            end
     end.
 
 %% @private
