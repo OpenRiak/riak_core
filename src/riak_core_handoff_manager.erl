@@ -503,12 +503,20 @@ get_concurrency_limit () ->
 
 %% true if handoff_concurrency (inbound + outbound) hasn't yet been reached
 handoff_concurrency_limit_reached () ->
-    Receivers = 
-        supervisor:count_children(riak_core_handoff_receiver_ip_sup) ++
-        supervisor:count_children(riak_core_handoff_receiver_dp_sup),
-    Senders=supervisor:count_children(riak_core_handoff_sender_sup),
-    ActiveReceivers=proplists:get_value(active,Receivers),
-    ActiveSenders=proplists:get_value(active,Senders),
+    ActiveReceivers = 
+        proplists:get_value(
+            active,
+            supervisor:count_children(riak_core_handoff_receiver_ip_sup)
+        ) +
+        proplists:get_value(
+            active,
+            supervisor:count_children(riak_core_handoff_receiver_dp_sup)
+        ),
+    ActiveSenders =
+        proplists:get_value(
+            active,
+            supervisor:count_children(riak_core_handoff_sender_sup)
+        ),
     get_concurrency_limit() =< (ActiveReceivers + ActiveSenders).
 
 send_handoff(HOType, ModSrcTarget, Node, Pid, HS,Opts) ->

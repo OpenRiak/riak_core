@@ -80,12 +80,14 @@ complete(Pid) ->
 init([Peer]) ->
     ReplyFun = fun(Msg) when is_binary(Msg) -> ok end,
     ProcessState = riak_core_handoff_processor:init_state(Peer, ReplyFun),
+    Timeout = get_handoff_timeout(),
     {
         ok,
         #state{
             recv_timeout_ms = get_handoff_timeout(),
             process_state = ProcessState
-        }
+        },
+        Timeout
     }.
 
 handle_call({MsgCode, Msg}, _From, State) ->
