@@ -27,7 +27,7 @@
 -export([start_link/0]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2,
          terminate/2, code_change/3]).
--export([get_handoff_ip/0, sock_opts/0, new_connection/2]).
+-export([get_handoff_ip/0, sock_opts/0, new_connection/2, listener_enabled/0]).
 -record(state, {
           ipaddr :: string(),
           portnum :: integer(),
@@ -40,8 +40,14 @@ start_link() ->
     SslOpts = riak_core_handoff_sender:get_handoff_ssl_options(),
     gen_nb_server:start_link(?MODULE, IpAddr, PortNum, [IpAddr, PortNum, SslOpts]).
 
+-spec get_handoff_ip() -> {ok, string()} | {error, listener_disabled}.
 get_handoff_ip() ->
-    riak_core_gen_server:call(?MODULE, handoff_ip, infinity).
+    case listener_enabled() of
+        true ->
+            gen_server:call(?MODULE, handoff_ip, infinity);
+        _ ->
+            {error, listener_disabled}
+    end.
 
 init([IpAddr, PortNum, SslOpts]) ->
     register(?MODULE, self()),
@@ -74,10 +80,10 @@ terminate(_Reason, _State) -> ok.
 code_change(_OldVsn, State, _Extra) -> {ok, State}.
 
 new_connection(Socket, State = #state{ssl_opts = SslOpts}) ->
-    case riak_core_handoff_manager:add_inbound(SslOpts) of
+    case riak_core_handoff_manager:add_inbound({ip, SslOpts}) of
         {ok, Pid} ->
             ok = gen_tcp:controlling_process(Socket, Pid),
-            ok = riak_core_handoff_receiver:set_socket(Pid, Socket),
+            ok = riak_core_handoff_receiver_ip:set_socket(Pid, Socket),
             {ok, State};
         {error, _Reason} ->
             riak_core_stat:update(rejected_handoffs),
@@ -85,3 +91,11 @@ new_connection(Socket, State = #state{ssl_opts = SslOpts}) ->
             {ok, State}
     end.
 
+-spec listener_enabled() -> boolean().
+listener_enabled() ->
+    case application:get_env(riak_core, handoff_listener, true) of
+        true ->
+            true;
+        _ ->
+            false
+    end.
