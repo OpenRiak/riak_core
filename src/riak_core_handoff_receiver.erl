@@ -164,19 +164,27 @@ process_message(
         [{mod_src_tgt, {VNodeMod, undefined, Partition}}, {vnode_pid, VNode}],
     riak_core_handoff_manager:set_recv_data(self(), Data),
     State#state{partition=Partition, vnode=VNode};
-process_message(?PT_MSG_BATCH, MsgData, State) ->
+process_message(
+        ?PT_MSG_BATCH,
+        <<131:8/integer, 108:8/integer, _Bin/binary>> = MsgData,
+        State
+    ) ->
     lists:foldl(
-        fun(Obj, StateAcc) ->
+        fun(Obj, StateAcc) when is_binary(Obj) ->
             process_message(?PT_MSG_OBJ, Obj, StateAcc)
         end,
         State,
-        binary_to_term(MsgData));
+        binary_to_term(MsgData, [safe]));
 process_message(
         ?PT_MSG_OBJ,
         MsgData,
         State =
             #state{
-                vnode=VNode, count=Count, vnode_timeout_len=VNodeTimeout}) ->
+                vnode=VNode,
+                count=Count,
+                vnode_timeout_len=VNodeTimeout
+            }
+    )  when is_binary(MsgData) ->
     Msg = {handoff_data, MsgData},
     try gen_fsm:sync_send_all_state_event(VNode, Msg, VNodeTimeout) of
         ok ->
@@ -188,28 +196,27 @@ process_message(
             exit({error, {vnode_timeout, VNodeTimeout, size(MsgData)}})
     end;
 process_message(
-        ?PT_MSG_OLDSYNC, MsgData, State=#state{sock=Socket, tcp_mod=TcpMod}) ->
-    % Message still required for now, as when upgrading, may have a sender in
-    % the cluster which has not upgraded ... and so will still send OLDSYNC 
-    TcpMod:send(Socket, <<?PT_MSG_OLDSYNC:8,"sync">>),
-    <<VNodeModBin/binary>> = MsgData,
-    VNodeMod = binary_to_atom(VNodeModBin, utf8),
-    State#state{vnode_mod=VNodeMod};
-process_message(
         ?PT_MSG_SYNC,
         _MsgData,
         State=#state{sock=Socket, tcp_mod=TcpMod}) ->
     TcpMod:send(Socket, <<?PT_MSG_SYNC:8, "sync">>),
     State;
-process_message(?PT_MSG_CONFIGURE, MsgData, State) ->
-    ConfProps = binary_to_term(MsgData),
+process_message(
+        ?PT_MSG_CONFIGURE,
+        <<131:8/integer, 108:8/integer, _Bin/binary>> = MsgData,
+        State
+    ) ->
+    ConfProps = binary_to_term(MsgData, [safe]),
     % Partition used will be over-written by ?PT_MSG_INIT
     State#state{
         vnode_mod=proplists:get_value(vnode_mod, ConfProps),
         partition=proplists:get_value(partition, ConfProps)};
-process_message(_, _MsgData, State=#state{sock=Socket,
-                                          tcp_mod=TcpMod}) ->
-    TcpMod:send(Socket, <<255:8,"unknown_msg">>),
+process_message(MsgRef, MsgData, State=#state{sock=Socket, tcp_mod=TcpMod}) ->
+    ?LOG_INFO(
+        "Unknown message with reference ~0p length ~w",
+        [MsgRef, byte_size(MsgData)]
+    ),
+    TcpMod:send(Socket, <<255:8, "unknown_msg">>),
     State.
 
 handle_cast(_Msg, State) -> {noreply, State}.
