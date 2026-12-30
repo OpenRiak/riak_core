@@ -76,6 +76,7 @@
 -type context() :: #context{}.
 -type bucket() :: {binary(), binary()} | binary().
 -type permission() :: {string()} | {string(), bucket()}.
+-type wildcard_check() :: {string(), wildcard}.
 -type userlist() :: all | [string()].
 
 prettyprint_users([all], _) ->
@@ -351,7 +352,10 @@ prettyprint_permissions([Permission|Rest], Width, [H|T] =Acc) ->
 prettyprint_permissions([Permission|Rest], Width, Acc) ->
     prettyprint_permissions(Rest, Width, [[Permission] | Acc]).
 
--spec check_permission(Permission :: permission(), Context :: context()) ->
+-spec check_permission(
+    Permission :: permission() | wildcard_check(),
+    Context :: context()
+) ->
     {true, context()} | {false, binary(), context()}.
 check_permission({Permission}, Context0) ->
     Context = maybe_refresh_context(Context0),
@@ -900,13 +904,18 @@ match_grant(Bucket, Grants) ->
     AnyGrants = proplists:get_value(any, Grants, []),
     %% find the first grant that matches the bucket name and then merge in the
     %% 'any' grants, if any
-    lists:umerge(lists:sort(lists:foldl(fun({B, P}, Acc) when Bucket == B ->
-                        P ++ Acc;
-                   ({B, P}, Acc) when element(1, Bucket) == B ->
-                        %% wildcard match against bucket type
-                        P ++ Acc;
-                   (_, Acc) ->
-                        Acc
+    lists:umerge(
+        lists:sort(
+            lists:foldl(
+                fun({B, P}, Acc) when Bucket == B ->
+                    P ++ Acc;
+                ({B, P}, Acc) when element(1, Bucket) == B ->
+                    %% wildcard match against bucket type
+                    P ++ Acc;
+                ({_B, P}, Acc) when Bucket == wildcard ->
+                    P ++ Acc;
+                (_, Acc) ->
+                    Acc
                 end, [], Grants)), lists:sort(AnyGrants)).
 
 maybe_refresh_context(Context) ->
@@ -1343,5 +1352,7 @@ bucket2bin(Name) ->
 bucket2iolist({Type, Bucket}) ->
     [unicode:characters_to_binary(Type, utf8, utf8), "/",
      unicode:characters_to_binary(Bucket, utf8, utf8)];
+bucket2iolist(wildcard) ->
+    <<"wildcard">>;
 bucket2iolist(Bucket) ->
      unicode:characters_to_binary(Bucket, utf8, utf8).
